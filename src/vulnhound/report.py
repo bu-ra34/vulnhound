@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import urllib.parse
 
 from vulnhound.models import Finding, Location, Severity
 
@@ -24,9 +25,15 @@ _SARIF_LEVEL = {
 
 
 def finding_id(rule: str, sink: Location, source: Location) -> str:
-    """Stable id: 'VH-' + 6 hex chars of sha256 over rule and both locations (cols ignored)."""
-    key = f"{rule}|{sink.path}:{sink.line}|{source.path}:{source.line}"
-    return "VH-" + hashlib.sha256(key.encode()).hexdigest()[:6]
+    """Stable id: 'VH-' + 12 hex chars of sha256 over rule, both locations and their columns.
+
+    Columns are part of the key: two sinks on one source line (``a(); b()``) share a rule and
+    line, so a line-only key merged them and one finding silently disappeared.
+    """
+    key = (
+        f"{rule}|{sink.path}:{sink.line}:{sink.col}|{source.path}:{source.line}:{source.col}"
+    )
+    return "VH-" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
 def _sorted(findings: list[Finding]) -> list[Finding]:
@@ -100,7 +107,11 @@ def _region(loc: Location) -> dict:
 
 
 def _physical(loc: Location) -> dict:
-    return {"artifactLocation": {"uri": loc.path}, "region": _region(loc)}
+    # SARIF needs a URI reference: a raw path is wrong as soon as it holds a space, '#', '?',
+    # '%' or a non-ASCII character (the artifact then resolves to a different (or no) file).
+    uri = urllib.parse.quote(loc.path, safe="/")
+    return {"artifactLocation": {"uri": uri}, "region": _region(loc)}
+
 
 
 def to_sarif(findings: list[Finding], meta: dict) -> str:

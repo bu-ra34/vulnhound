@@ -54,9 +54,23 @@ def finding_from_dict(d: dict) -> Finding:
 
 
 def load_findings(root: Path) -> tuple[list[Finding], dict]:
-    """Return (findings, meta). Raises FileNotFoundError if `analyze` has not run."""
+    """Return (findings, meta). Raises FileNotFoundError if `analyze` has not run.
+
+    Raises ValueError when the store is not the documented shape, so callers can report a
+    broken cache instead of surfacing a KeyError/TypeError traceback from deep inside.
+    """
     data = json.loads(_path(root).read_text(encoding="utf-8"))
-    return [finding_from_dict(d) for d in data["findings"]], data.get("meta", {})
+    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+        raise ValueError("malformed findings store: expected an object with a 'findings' list")
+    meta = data.get("meta") or {}
+    if not isinstance(meta, dict):
+        raise ValueError("malformed findings store: 'meta' is not an object")
+    findings = []
+    for entry in data["findings"]:
+        if not isinstance(entry, dict):
+            raise ValueError("malformed findings store: a finding is not an object")
+        findings.append(finding_from_dict(entry))
+    return findings, meta
 
 
 def get_finding(root: Path, finding_id: str) -> Finding | None:

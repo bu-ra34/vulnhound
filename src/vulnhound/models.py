@@ -64,7 +64,7 @@ class Step:
 
 @dataclass
 class Finding:
-    id: str  # stable short hash, e.g. "VH-3f9a1c"
+    id: str  # stable short hash, e.g. "VH-3f9a1c7be204"
     # e.g. "sqli", "cmdi", "ssti", "ssrf", "path-traversal", "deserialization", "code-exec"
     rule: str
     cwe: str  # e.g. "CWE-89"

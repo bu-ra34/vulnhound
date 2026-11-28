@@ -29,9 +29,13 @@ META = {"version": "0.1.0", "root": "/proj"}
 def test_finding_id_stable():
     a, b = Location("a.py", 3, 1), Location("b.py", 9)
     i = finding_id("sqli", a, b)
-    assert i == finding_id("sqli", Location("a.py", 3, 99), b)
+    # Stable across runs, but columns are part of the key: two sinks on one line must not
+    # collapse into one id (that silently dropped a finding).
+    assert i == finding_id("sqli", Location("a.py", 3, 1), b)
+    assert i != finding_id("sqli", Location("a.py", 3, 99), b)
+    assert i != finding_id("sqli", Location("a.py", 4, 1), b)
     assert i != finding_id("cmdi", a, b)
-    assert i.startswith("VH-") and len(i) == 9
+    assert i.startswith("VH-") and len(i) == 15
     int(i[3:], 16)
 
 

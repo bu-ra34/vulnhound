@@ -2,7 +2,8 @@
 
 **Finds real vulnerabilities. Proves them. Fixes them. Without burning your tokens.**
 
-> Status: pre-alpha. Only `estimate` and `version` work today; the rest is on the roadmap.
+> Status: early alpha. `analyze`, `slice`, `report`, `estimate` and `prove` work today;
+> `prove` needs docker or unshare (it never runs the PoC on the host).
 
 [Türkçe](README.tr.md)
 

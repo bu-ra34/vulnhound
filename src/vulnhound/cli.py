@@ -151,9 +151,13 @@ def cmd_report(args: argparse.Namespace) -> int:
     from vulnhound import report, store
 
     root = Path(args.root).resolve()
+    if not root.is_dir():
+        # A typo'd --root must not render an empty report with exit 0 (a clean bill of health).
+        print(f"vulnhound: not a directory: {root}", file=sys.stderr)
+        return EXIT_USAGE
     try:
         findings, meta = store.load_findings(root)
-    except (OSError, ValueError, KeyError):
+    except FileNotFoundError:
         findings = _run_analysis(
             root,
             use_cache=True,
@@ -161,11 +165,20 @@ def cmd_report(args: argparse.Namespace) -> int:
             local=args.include_local_sources,
         )
         meta = {}
+    except (OSError, ValueError, KeyError) as e:
+        print(f"vulnhound: could not read stored findings: {e}", file=sys.stderr)
+        return EXIT_USAGE
     meta = {**meta, "version": __version__, "root": meta.get("root", str(root))}
     render = {"json": report.to_json, "sarif": report.to_sarif, "markdown": report.to_markdown}
     out = render[args.format](findings, meta)
     if args.output:
-        Path(args.output).write_text(out, encoding="utf-8")
+        target = Path(args.output)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(out, encoding="utf-8")
+        except OSError as e:
+            print(f"vulnhound: cannot write {target}: {e}", file=sys.stderr)
+            return EXIT_USAGE
     else:
         print(out)
     return EXIT_OK
@@ -215,7 +228,9 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--poc", required=True, metavar="FILE")
     pr.add_argument("--root", default=".", help="project root of the last analyze run")
     pr.add_argument("--backend", choices=["auto", "docker", "unshare"], default="auto")
-    pr.add_argument("--timeout", type=float, default=10.0, help="PoC time limit in seconds")
+    pr.add_argument(
+        "--timeout", type=_positive_float, default=10.0, help="PoC time limit in seconds"
+    )
     pr.add_argument("--json", action="store_true")
     pr.add_argument("--verbose", action="store_true", help="also print PoC stdout/stderr")
     pr.set_defaults(func=cmd_prove)
@@ -237,13 +252,32 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _positive_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not (value > 0) or value == float("inf"):
+        raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help(sys.stderr)
         return EXIT_USAGE
-    return args.func(args)
+    try:
+        return args.func(args)
+    except BrokenPipeError:
+        # `vulnhound analyze . | head`: the reader closed the pipe. Not an error, and exit 1
+        # here would be indistinguishable from "findings found".
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+        return EXIT_OK
 
 
 if __name__ == "__main__":

@@ -20,4 +20,9 @@ def safe(detail: str = "") -> None:
 
 def canary_path() -> str:
     """Path of a secret file outside the project; reading it proves traversal."""
-    return os.environ["VULNHOUND_CANARY"]
+    path = os.environ.get("VULNHOUND_CANARY")
+    if not path:
+        raise RuntimeError(
+            "canary_path() is only available under `vulnhound prove` (VULNHOUND_CANARY is unset)"
+        )
+    return path
