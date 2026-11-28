@@ -208,10 +208,15 @@ def _build_sinks() -> tuple[Sink, ...]:
             _M,
             "Django Manager.raw(); wildcard receiver, many false positives (e.g. non-ORM .raw)",
         ),
-        _sql(
+        Sink(
             "*.extra",
+            "sqli",
+            "CWE-89",
             _M,
-            "Django QuerySet.extra(); dangerous in where=/select=/tables= string args",
+            (0,),
+            ("sql", "query", "statement", "where", "select", "tables", "order_by"),
+            "Django QuerySet.extra(); dangerous in where=/select=/tables=/order_by= string args "
+            "(params= is bound, so it is not a sink)",
         ),
         _sql(
             "django.db.models.expressions.RawSQL",

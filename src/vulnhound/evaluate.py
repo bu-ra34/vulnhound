@@ -15,12 +15,22 @@ Key = tuple[str, int, str]
 
 
 def load_expectations(root: Path) -> set[Key]:
-    """Scan ``*.py`` under root for ``# VH-EXPECT: rule[, rule]`` comments."""
+    """Scan the analysable ``*.py`` under root for ``# VH-EXPECT: rule[, rule]`` comments.
+
+    Discovery matches the analyzer's own file list: a label inside ``venv/`` or
+    ``node_modules/`` can never be produced as a finding, so counting it turned every such
+    label into a permanent false negative.
+    """
+    from .project import discover
+
     root = Path(root)
     out: set[Key] = set()
-    for path in sorted(root.rglob("*.py")):
+    for path in discover(root):
         rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
         for lineno, line in enumerate(text.splitlines(), 1):
             m = _EXPECT.search(line)
             if not m:
@@ -45,12 +55,16 @@ class EvalResult:
     @property
     def recall(self) -> float:
         n = len(self.tp) + len(self.fn)
-        return len(self.tp) / n if n else 1.0
+        # No labelled positives means there is nothing to recall: reporting 1.00 let an empty
+        # or broken expectation set pass a quality gate.
+        return len(self.tp) / n if n else 0.0
 
     def format(self) -> str:
+        positives = len(self.tp) + len(self.fn)
+        recall = f"{self.recall:.2f}" if positives else "n/a (no labelled findings)"
         lines = [
             f"tp={len(self.tp)} fp={len(self.fp)} fn={len(self.fn)} "
-            f"precision={self.precision:.2f} recall={self.recall:.2f}"
+            f"precision={self.precision:.2f} recall={recall}"
         ]
         for tag, items in (("FN", self.fn), ("FP", self.fp)):
             for path, line, rule in sorted(items):

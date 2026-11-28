@@ -411,6 +411,9 @@ def run(root: Path, finding_id: str, *, max_lines: int = 80) -> int:
     except FileNotFoundError:
         print("no analysis found; run `vulnhound analyze` first", file=sys.stderr)
         return 2
+    except (OSError, ValueError, KeyError) as e:
+        print(f"could not read stored findings: {e}; re-run `vulnhound analyze`", file=sys.stderr)
+        return 2
     finding = next((f for f in findings if f.id == finding_id), None)
     if finding is None:
         print(f"unknown finding id: {finding_id}", file=sys.stderr)

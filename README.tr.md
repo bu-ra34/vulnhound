@@ -2,7 +2,8 @@
 
 **Gerçek zafiyetleri bulur. Kanıtlar. Düzeltir. Token'larını yakmadan.**
 
-> Durum: pre-alpha. Şu an yalnızca `estimate` ve `version` çalışıyor; gerisi yol haritasında.
+> Durum: erken alpha. `analyze`, `slice`, `report`, `estimate` ve `prove` bugün çalışıyor;
+> `prove` için docker ya da unshare gerekir (PoC asla ana makinede çalışmaz).
 
 [English](README.md)
 

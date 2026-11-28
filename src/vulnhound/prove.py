@@ -19,9 +19,27 @@ EXIT_PROVEN, EXIT_SAFE, EXIT_USAGE, EXIT_UNVERIFIED = 0, 1, 2, 3
 
 def _detail(stdout: str, marker: str) -> str:
     for line in stdout.splitlines():
-        if line.startswith(marker):
-            return line[len(marker) :].lstrip(": ").strip()
+        stripped = line.strip()
+        if stripped.startswith(marker):
+            return stripped[len(marker) :].lstrip(": ").strip()
     return ""
+
+
+def _marker_detail(res, marker: str) -> str | None:
+    """Detail of a marker line in either stream, or None when the marker is absent.
+
+    A PoC may report through ``logging`` or a child process, so the marker can land on stderr;
+    checking stdout alone reported such an exploit as "SAFE". The match is line-anchored so a
+    marker quoted inside a traceback is not mistaken for a verdict.
+    """
+    for stream in (res.stdout, res.stderr):
+        if marker in stream:
+            for line in stream.splitlines():
+                stripped = line.strip()
+                if stripped.startswith(marker):
+                    return stripped[len(marker) :].lstrip(": ").strip()
+    return None
+
 
 
 def _tail(text: str, n: int = 300) -> str:
@@ -35,12 +53,14 @@ def _verdict(res) -> tuple[str, str, int]:
     if res.killed or res.timed_out:
         why = res.reason or ("timed out" if res.timed_out else "killed")
         return "UNVERIFIED", why, 3
-    if PROVEN_MARKER in res.stdout:
-        return "PROVEN", _detail(res.stdout, PROVEN_MARKER), 0
+    proven = _marker_detail(res, PROVEN_MARKER)
+    if proven is not None:
+        return "PROVEN", proven, 0
+    safe = _marker_detail(res, SAFE_MARKER)
+    if safe is not None:
+        return "SAFE", safe, 1
     if res.exit_code == 0:
-        return "SAFE", _detail(res.stdout, SAFE_MARKER), 1
-    if SAFE_MARKER in res.stdout:
-        return "SAFE", _detail(res.stdout, SAFE_MARKER), 1
+        return "SAFE", "", 1
     return "UNVERIFIED", f"PoC error (exit {res.exit_code}): {_tail(res.stderr)}", 3
 
 

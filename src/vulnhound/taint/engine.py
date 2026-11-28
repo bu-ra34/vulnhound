@@ -459,6 +459,55 @@ def _pure(s: str) -> bool:
     return "(" not in s and "[" not in s and "<" not in s
 
 
+def _expanded_keywords(keywords) -> list[tuple[str | None, ast.expr]]:
+    """Name/value pairs for a call's keywords, splicing constant-key ``**{...}`` literals.
+
+    ``kw.arg`` is ``None`` for ``**expr``; folding every entry under ``None`` lost the taint
+    for named sinks, so ``open(**{"file": tainted})`` was never reported.
+    """
+    out: list[tuple[str | None, ast.expr]] = []
+    for kw in keywords:
+        if kw.arg is not None:
+            out.append((kw.arg, kw.value))
+            continue
+        v = kw.value
+        if (
+            isinstance(v, ast.Dict)
+            and v.keys
+            and all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in v.keys)
+        ):
+            out.extend(
+                (k.value, val)  # type: ignore[union-attr]
+                for k, val in zip(v.keys, v.values, strict=True)
+            )
+        else:
+            out.append((None, v))
+    return out
+
+
+def _positional_args(args) -> tuple[list[ast.expr], frozenset[int]]:
+    """Positional argument expressions; ``*[a, b]`` literals are spliced in place.
+
+    Returns the expressions and the indices whose expansion length is unknown (``*xs``), which
+    must not be mapped onto a single parameter.
+    """
+    out: list[ast.expr] = []
+    unknown: set[int] = set()
+    for a in args:
+        if not isinstance(a, ast.Starred):
+            out.append(a)
+            continue
+        v = a.value
+        if isinstance(v, (ast.List, ast.Tuple)) and not any(
+            isinstance(e, ast.Starred) for e in v.elts
+        ):
+            out.extend(v.elts)
+            continue
+        unknown.add(len(out))
+        out.append(v)
+    return out, frozenset(unknown)
+
+
 def _collect_nodes(tree: ast.Module, module: str) -> dict[str, ast.AST]:
     out: dict[str, ast.AST] = {f"{module}.<module>": tree}
 
@@ -673,12 +722,15 @@ class Engine:
             if changed:
                 for c in self.ix.callers(q):
                     self.enqueue(c)
-        out: dict[str, Finding] = {}
+        out: dict[tuple, Finding] = {}
         for fs in self.fn_findings.values():
             for f in fs:
-                old = out.get(f.id)
+                # Key on the finding itself, not on its id: an id collision must never delete
+                # a finding (two sinks on one source line used to share one id).
+                key = (f.rule, f.sink, f.source)
+                old = out.get(key)
                 if old is None or f.confidence > old.confidence:
-                    out[f.id] = f
+                    out[key] = f
         return sorted(out.values(), key=lambda f: (f.sink.path, f.sink.line, f.rule, f.id))
 
     def update_exports(self, q: str, env: dict[str, Taint]) -> None:
@@ -767,6 +819,11 @@ class _FuncAnalyzer:
             if t is None and head not in self.bound:
                 t = self.mtypes.get(head)
             if t is not None:
+                if "." not in rest:
+                    # calling an inherited method on a typed receiver (subclass instances)
+                    found = self.ix.resolve_method(t, rest)
+                    if found is not None:
+                        return found
                 return f"{t}.{rest}"
         return self.eng.resolve(self.module, self.qual, dotted)
 
@@ -1179,6 +1236,16 @@ class _FuncAnalyzer:
             and isinstance(s.targets[0], ast.Name)
         ):
             self.alias[s.targets[0].id] = [k for a in val.args for k in _keys_of(a)]
+        elif (
+            isinstance(val, ast.Attribute)
+            and val.attr in ("hostname", "netloc", "host")
+            and isinstance(val.value, ast.Call)
+            and _chain(val.value.func).rpartition(".")[2] in _URL_PARSERS
+            and len(s.targets) == 1
+            and isinstance(s.targets[0], ast.Name)
+        ):
+            # host = urlparse(u).hostname: a guard on `host` is a guard on `u` too
+            self.alias[s.targets[0].id] = [k for a in val.value.args for k in _keys_of(a)]
 
     def bind(self, target: ast.AST, t: Taint | None, at: ast.AST, valnode: ast.AST) -> None:
         tt = type(target)
@@ -1339,6 +1406,14 @@ class _FuncAnalyzer:
             self.env = saved
             return acc
         if t is ast.Lambda:
+            # A lambda body is code: visit it in a copied scope (its parameters stay
+            # symbolic) so a sink inside it is found even when the call site is elsewhere.
+            saved = self.env
+            self.env = dict(saved)
+            try:
+                self.ev(n.body)  # type: ignore[attr-defined]
+            finally:
+                self.env = saved
             return None
         if t in (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp):
             return self.comp(n)
@@ -1477,12 +1552,14 @@ class _FuncAnalyzer:
     def call(self, n: ast.Call) -> Taint | None:
         func = n.func
         name = _chain(func)
-        arg_nodes = [a.value if isinstance(a, ast.Starred) else a for a in n.args]
-        arg_ts = [self.ev(a) for a in arg_nodes]
+        pos_nodes, unknown_stars = _positional_args(n.args)
+        arg_ts = [self.ev(a) for a in pos_nodes]
         kw_ts: dict[str | None, Taint | None] = {}
-        for kw in n.keywords:
-            v = self.ev(kw.value)
-            kw_ts[kw.arg] = tmerge(kw_ts.get(kw.arg), v)
+        for kw_name, kw_node in _expanded_keywords(n.keywords):
+            v = self.ev(kw_node)
+            kw_ts[kw_name] = tmerge(kw_ts.get(kw_name), v)
+        if isinstance(func, ast.Lambda):
+            return self.lambda_call(func, arg_ts, n)
         recv_t = None
         if isinstance(func, ast.Attribute):
             recv_t = self.ev(func.value)
@@ -1512,7 +1589,7 @@ class _FuncAnalyzer:
         if _is_validator(name.rpartition(".")[2]) or _is_validator(last):
             if not match_sink(resolved):
                 if resolved in self.ix.functions:  # validator that itself reaches a sink
-                    self.project_call(n, resolved, name, arg_ts, kw_ts, recv_t)
+                    self.project_call(n, resolved, name, arg_ts, kw_ts, recv_t, unknown_stars)
                 merged = self.merge_all(recv_t, arg_ts, kw_ts)
                 return None if merged is None else _add_san(merged, _GUARD_RULES)
 
@@ -1523,23 +1600,35 @@ class _FuncAnalyzer:
         # lookups keyed by a tainted id return stored objects, not attacker-supplied content
         if self.is_lookup(n, name, last, recv_t):
             if resolved in self.ix.functions:
-                self.project_call(n, resolved, name, arg_ts, kw_ts, recv_t)
+                self.project_call(n, resolved, name, arg_ts, kw_ts, recv_t, unknown_stars)
             else:
-                self.check_sinks(n, name, resolved, arg_nodes, arg_ts, kw_ts, recv_t)
+                self.check_sinks(n, name, resolved, arg_ts, kw_ts, recv_t)
             return None
 
         # project function: summaries
         if resolved in self.ix.functions:
-            return self.project_call(n, resolved, name, arg_ts, kw_ts, recv_t)
+            return self.project_call(n, resolved, name, arg_ts, kw_ts, recv_t, unknown_stars)
 
         # mutating container methods taint the receiver
         if isinstance(func, ast.Attribute) and func.attr in _MUTATORS:
             allt = self.merge_all(None, arg_ts, kw_ts)
-            if allt is not None and isinstance(func.value, ast.Name):
-                cur = self.env.get(func.value.id)
-                self.env[func.value.id] = tmerge(cur, allt)  # type: ignore[assignment]
+            if allt is not None:
+                if isinstance(func.value, ast.Name):
+                    cur = self.env.get(func.value.id)
+                    self.env[func.value.id] = tmerge(cur, allt)  # type: ignore[assignment]
+                elif (
+                    isinstance(func.value, ast.Attribute)
+                    and isinstance(func.value.value, ast.Name)
+                    and self.recv is not None
+                    and func.value.value.id == self.recv
+                ):
+                    # self.items.append(tainted): the field carries the taint to later reads
+                    self.field_write(
+                        func.value.attr,
+                        self.with_step(allt, self.loc(n), f"appended to {func.value.attr}"),
+                    )
 
-        sink_rules = self.check_sinks(n, name, resolved, arg_nodes, arg_ts, kw_ts, recv_t)
+        sink_rules = self.check_sinks(n, name, resolved, arg_ts, kw_ts, recv_t)
 
         if last in _NO_PROPAGATE and "." not in resolved:
             return None
@@ -1550,11 +1639,24 @@ class _FuncAnalyzer:
         ):
             return None
         out = self.merge_all(recv_t, arg_ts, kw_ts)
-        if out is not None and last in ("format", "join", "format_map"):
+        if out is not None and last in ("format", "join", "format_map", "replace"):
             out = replace(out, built=True)
         if out is not None and last in ("get_full_path", "get_full_path_info"):
             out = _add_san(out, _URL_RULES)
         return out
+
+    def lambda_call(self, lam: ast.Lambda, arg_ts: list, at: ast.AST) -> Taint | None:
+        """Bind the arguments to a directly-invoked lambda's parameters and analyze its body."""
+        saved = self.env
+        self.env = dict(saved)
+        params = [a.arg for a in lam.args.args]
+        for i, t in enumerate(arg_ts):
+            if t is not None and i < len(params):
+                self.env[params[i]] = self.with_step(t, self.loc(at), "passed to lambda")
+        try:
+            return self.ev(lam.body)
+        finally:
+            self.env = saved
 
     def is_lookup(self, n: ast.Call, name: str, last: str, recv_t: Taint | None) -> bool:
         """ORM / DAO / store lookups: ``Model.objects.get``, ``session.get``, ``find_by_id``, ..."""
@@ -1620,7 +1722,7 @@ class _FuncAnalyzer:
             acc = tmerge(acc, a)
         return acc
 
-    def check_sinks(self, n, name, resolved, arg_nodes, arg_ts, kw_ts, recv_t) -> set[str]:
+    def check_sinks(self, n, name, resolved, arg_ts, kw_ts, recv_t) -> set[str]:
         cands = match_sink(resolved)
         recv_only = False
         if not cands and isinstance(n.func, ast.Attribute):
@@ -1628,7 +1730,7 @@ class _FuncAnalyzer:
             recv_only = bool(cands)
         if not cands or resolved in _SKIP_SINKS:
             return set()
-        kws = {k.arg: k.value for k in n.keywords if k.arg}
+        kws = {k: v for k, v in _expanded_keywords(n.keywords) if k is not None}
         good: list[Sink] = []
         for s in cands:
             if s.requires_kwarg and not all(
@@ -1690,7 +1792,11 @@ class _FuncAnalyzer:
         if not (src_dirty or par_dirty):
             return
         if hit.needs_built and not t.built and not t.params:
-            return
+            if t.src is None:
+                return
+            # A wholly attacker-supplied query string is SQL injection even when it was not
+            # "built" by formatting: `execute(request.args["sql"])` was silently dropped.
+            hit = replace(hit, needs_built=False, conf=min(hit.conf, 0.3))
         steps = (*t.steps, *hop, *hit.steps)
         if src_dirty and t.src is not None and (not hit.needs_built or t.built):
             self.emit(t.src, hit, steps, interproc)
@@ -1735,7 +1841,9 @@ class _FuncAnalyzer:
             )
         )
 
-    def project_call(self, n, resolved, name, arg_ts, kw_ts, recv_t) -> Taint | None:
+    def project_call(
+        self, n, resolved, name, arg_ts, kw_ts, recv_t, unknown_stars=frozenset()
+    ) -> Taint | None:
         eng = self.eng
         summ = eng.summ.get(resolved)
         if summ is None:
@@ -1743,7 +1851,7 @@ class _FuncAnalyzer:
         pos = eng.pos_params(resolved)
         mapping: list[tuple[str, Taint]] = []
         for i, t in enumerate(arg_ts):
-            if t is not None and i < len(pos) and not isinstance(n.args[i], ast.Starred):
+            if t is not None and i < len(pos) and i not in unknown_stars:
                 mapping.append((pos[i], t))
         for kn, t in kw_ts.items():
             if t is not None and kn is not None:
