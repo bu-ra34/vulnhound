@@ -81,3 +81,47 @@ def test_analyze_groups_and_no_group(tmp_path, capsys):
     for f in flat:
         assert main(["slice", f["id"], "--root", str(tmp_path)]) == 0
         capsys.readouterr()
+
+
+_SSRF = (
+    "import requests\nfrom flask import Flask, request\napp = Flask(__name__)\n"
+    "@app.route('/x')\ndef x():\n    return requests.get(request.args['u'])\n"
+)
+
+
+def test_analyze_fail_on(tmp_path, capsys):
+    (tmp_path / "app.py").write_text(_SSRF)  # one MEDIUM (ssrf) finding
+    assert main(["analyze", str(tmp_path), "--no-cache"]) == 1  # default: any finding fails
+    capsys.readouterr()
+    assert main(["analyze", str(tmp_path), "--no-cache", "--fail-on", "critical"]) == 0
+    assert "ssrf" in capsys.readouterr().out  # still displayed, just not failing
+    assert main(["analyze", str(tmp_path), "--no-cache", "--fail-on", "medium"]) == 1
+    capsys.readouterr()
+
+
+def test_analyze_baseline(tmp_path, capsys):
+    (tmp_path / "app.py").write_text(_VULN)  # one cmdi finding
+    main(["analyze", str(tmp_path), "--no-cache", "--json", "--no-group"])
+    data = json.loads(capsys.readouterr().out)
+    base = tmp_path / "baseline.json"
+    base.write_text(json.dumps(data))
+    rc = main(["analyze", str(tmp_path), "--no-cache", "--baseline", str(base)])
+    out = capsys.readouterr()
+    assert rc == 0  # every finding is in the baseline
+    assert "baseline suppressed 1" in out.err and "no findings" in out.out
+
+
+def test_analyze_baseline_list_of_ids(tmp_path, capsys):
+    (tmp_path / "app.py").write_text(_VULN)
+    main(["analyze", str(tmp_path), "--no-cache", "--json", "--no-group"])
+    fid = json.loads(capsys.readouterr().out)["findings"][0]["id"]
+    base = tmp_path / "baseline.json"
+    base.write_text(json.dumps([fid]))  # bare list-of-ids form is accepted too
+    assert main(["analyze", str(tmp_path), "--no-cache", "--baseline", str(base)]) == 0
+    capsys.readouterr()
+
+
+def test_analyze_baseline_missing_file(tmp_path, capsys):
+    (tmp_path / "app.py").write_text(_VULN)
+    rc = main(["analyze", str(tmp_path), "--no-cache", "--baseline", str(tmp_path / "nope.json")])
+    assert rc == 2 and "cannot read baseline" in capsys.readouterr().err

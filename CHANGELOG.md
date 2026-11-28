@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-11-28
+
+New in this release:
+
+- **XSS detection** now fires. The `xss` rule had sanitizers but no sinks, so it
+  never reported. It now flags the unambiguous bypasses: `markupsafe.Markup` /
+  `flask.Markup` / `jinja2.Markup`, Django `mark_safe` / `SafeString` /
+  `SafeText`, and `HTMLResponse` (Starlette/FastAPI). Escaping the value first
+  (`html.escape`, `markupsafe.escape`, Django `escape`, `bleach.clean`) clears
+  the taint, so `mark_safe(escape(x))` is correctly not reported.
+- **`vulnhound analyze --fail-on SEVERITY`**: exit non-zero only when a finding
+  at or above SEVERITY remains, so CI stays green on low/medium noise while
+  still failing on high/critical. Findings are still displayed.
+- **`vulnhound analyze --baseline FILE`**: suppress findings whose id appears in
+  FILE (create with `analyze --json --no-group > baseline.json`), to adopt
+  vulnhound on a codebase with existing findings and fail only on new ones.
+- `CONTRIBUTING.md`, plus README sections for a GitHub Action (SARIF upload to
+  code scanning) and a pre-commit hook.
+
+Also included (merged via #2):
 
 Detection (false negatives closed, each pinned by a test):
 
