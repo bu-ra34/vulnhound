@@ -86,6 +86,31 @@ def _run_analysis(root: Path, *, use_cache: bool, include_tests: bool, local: bo
     return analyze(index)
 
 
+def _load_baseline_ids(path: Path) -> set[str]:
+    """Collect finding ids from a baseline file (any JSON holding 'id' fields, or a list of ids).
+
+    Produce one with `vulnhound analyze --json --no-group > baseline.json`.
+    """
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    ids: set[str] = set()
+
+    def walk(obj) -> None:
+        if isinstance(obj, dict):
+            v = obj.get("id")
+            if isinstance(v, str):
+                ids.add(v)
+            for val in obj.values():
+                walk(val)
+        elif isinstance(obj, list):
+            for val in obj:
+                walk(val)
+        elif isinstance(obj, str) and obj.startswith("VH-"):
+            ids.add(obj)
+
+    walk(raw)
+    return ids
+
+
 def cmd_analyze(args: argparse.Namespace) -> int:
     from vulnhound import report, store
     from vulnhound.group import group_findings
@@ -94,6 +119,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if not root.is_dir():
         print(f"vulnhound: not a directory: {root}", file=sys.stderr)
         return EXIT_USAGE
+    baseline_ids: set[str] = set()
+    if args.baseline:
+        try:
+            baseline_ids = _load_baseline_ids(Path(args.baseline))
+        except (OSError, ValueError) as e:
+            print(f"vulnhound: cannot read baseline {args.baseline}: {e}", file=sys.stderr)
+            return EXIT_USAGE
     findings = _run_analysis(
         root,
         use_cache=not args.no_cache,
@@ -102,6 +134,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     )
     order = {s: i for i, s in enumerate(SEVERITIES)}
     findings = [f for f in findings if order[f.severity.value] >= order[args.min_severity]]
+    if baseline_ids:
+        suppressed = sum(1 for f in findings if f.id in baseline_ids)
+        findings = [f for f in findings if f.id not in baseline_ids]
+        if suppressed:
+            print(f"vulnhound: baseline suppressed {suppressed} finding(s)", file=sys.stderr)
     findings.sort(key=lambda f: (-order[f.severity.value], f.sink.path, f.sink.line))
     meta = {"version": __version__, "root": str(root)}
     try:
@@ -122,6 +159,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             print(f"{f.severity.value.upper()} {f.id} {f.rule} {f.sink} {f.message}{extra}")
         if not findings:
             print("no findings")
+    if args.fail_on:
+        failing = any(order[f.severity.value] >= order[args.fail_on] for f in findings)
+        return EXIT_FINDINGS if failing else EXIT_OK
     return EXIT_FINDINGS if findings else EXIT_OK
 
 
@@ -214,6 +254,20 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--json", action="store_true", help="machine-readable output")
     a.add_argument("--no-cache", action="store_true", help="ignore the index cache")
     a.add_argument("--min-severity", choices=SEVERITIES, default="low")
+    a.add_argument(
+        "--fail-on",
+        choices=SEVERITIES,
+        default=None,
+        metavar="SEVERITY",
+        help="exit non-zero only when a finding at or above SEVERITY remains "
+        "(for CI; default: exit 1 if there are any findings)",
+    )
+    a.add_argument(
+        "--baseline",
+        metavar="FILE",
+        help="suppress findings whose id appears in FILE "
+        "(create with: vulnhound analyze --json --no-group > baseline.json)",
+    )
     a.add_argument("--no-group", action="store_true", help="one line per finding, no grouping")
     _analysis_flags(a)
     a.set_defaults(func=cmd_analyze)

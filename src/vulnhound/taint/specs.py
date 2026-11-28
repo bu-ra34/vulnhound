@@ -899,6 +899,63 @@ def _build_sinks() -> tuple[Sink, ...]:
             "tainted redirect target",
         ),
     ]
+    # --- xss: tainted data rendered as HTML with escaping deliberately bypassed.
+    # Only unambiguous sinks are modelled: functions whose entire purpose is to
+    # mark a string as trusted HTML (Markup/mark_safe) or to serve a body as
+    # text/html (HTMLResponse). Escaping the value first (html.escape,
+    # markupsafe.escape, django ...html.escape, bleach.clean) clears the taint,
+    # so `mark_safe(escape(x))` is correctly not reported.
+    for p in ("markupsafe.Markup", "flask.Markup", "jinja2.Markup"):
+        s.append(
+            Sink(
+                p,
+                "xss",
+                "CWE-79",
+                _H,
+                (0,),
+                ("base",),
+                "wraps a string as safe HTML, bypassing autoescaping; tainted arg is injectable",
+            )
+        )
+    for p in ("django.utils.safestring.mark_safe", "django.utils.html.mark_safe"):
+        s.append(
+            Sink(
+                p,
+                "xss",
+                "CWE-79",
+                _H,
+                (0,),
+                ("s",),
+                "marks a string as safe HTML, disabling autoescape on tainted data",
+            )
+        )
+    for p in (
+        "django.utils.safestring.SafeString",
+        "django.utils.safestring.SafeText",
+    ):
+        s.append(
+            Sink(
+                p,
+                "xss",
+                "CWE-79",
+                _H,
+                (0,),
+                (),
+                "constructs a string flagged as safe HTML from tainted data",
+            )
+        )
+    for p in ("starlette.responses.HTMLResponse", "fastapi.responses.HTMLResponse"):
+        s.append(
+            Sink(
+                p,
+                "xss",
+                "CWE-79",
+                _H,
+                (0,),
+                ("content",),
+                "tainted content served with Content-Type: text/html",
+            )
+        )
     return tuple(s)
 
 
