@@ -16,6 +16,18 @@ from __future__ import annotations
 import ast
 
 
+def _base_name(n: ast.AST) -> str:
+    """Dotted base-class name without generic subscripts or call syntax.
+
+    ``Repo[int]`` -> ``Repo``: the subscript used to drop the whole base, losing the MRO.
+    """
+    s = _callname(n)
+    s = s.split("(")[0]
+    while s.endswith("[]"):
+        s = s[:-2]
+    return s
+
+
 def _callname(n: ast.AST) -> str:
     t = type(n)
     if t is ast.Name:
@@ -144,8 +156,8 @@ class _Extractor:
         for k in node.keywords:
             self.visit(k, sc, prefix, "x", cls)
         qual = f"{prefix}.{node.name}"
-        names = [_callname(b) for b in node.bases]
-        self.classes[qual] = [s for s in names if not any(c in s for c in "<([")]
+        names = [_base_name(b) for b in node.bases]
+        self.classes[qual] = [s for s in names if s and s != "<expr>"]
         for stmt in node.body:
             self.visit(stmt, sc, qual, "class", qual)
 

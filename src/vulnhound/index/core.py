@@ -75,6 +75,10 @@ class ProjectIndex:
         return list(self._callers.get(qualname, []))
 
     # -- resolution -----------------------------------------------------------
+    def resolve_method(self, cls: str, name: str) -> str | None:
+        """Resolve a method through the class hierarchy (``None`` when it is not a class)."""
+        return self._resolver.method(cls, name) if self._resolver else None
+
     def resolve(self, module_name: str, dotted_name: str, function: str | None = None) -> str:
         """Resolve *dotted_name* as seen from *module_name* (optionally inside *function*).
 
@@ -95,6 +99,24 @@ class ProjectIndex:
         return self._resolver.resolve(module_name, dotted_name, cls, function)
 
 
+def _unique_module_name(root: Path, path: Path, taken: dict) -> str:
+    """A unique module name for a file whose natural dotted name is already in use.
+
+    ``src/pkg/x.py`` and ``pkg/x.py`` both map to ``pkg.x``; keeping the first and skipping the
+    second silently excluded that file's code from the analysis.
+    """
+    parts = list(Path(relative_posix(root, path)).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+    base = ".".join(parts) or "module"
+    name = base
+    n = 2
+    while name in taken:
+        name = f"{base}__dup{n}"
+        n += 1
+    return name
+
+
 def build_index(root: Path, use_cache: bool = True, include_tests: bool = True) -> ProjectIndex:
     root = Path(root).resolve()
     idx = ProjectIndex(root)
@@ -107,7 +129,7 @@ def build_index(root: Path, use_cache: bool = True, include_tests: bool = True) 
             continue
         name = module_name_for(root, path)
         if name in idx.modules:
-            continue
+            name = _unique_module_name(root, path, idx.modules)
         rel = relative_posix(root, path)
         sha = hashlib.sha256(data).hexdigest()
         payload = cache.load(sha, name, rel) if cache else None
